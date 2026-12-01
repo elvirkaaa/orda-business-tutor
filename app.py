@@ -1,7 +1,12 @@
 import os, re
+import joblib
+import pandas as pd
 import streamlit as st
 
 UNI = "Orda Business"
+ARTIFACTS_DIR = "model_artifacts"
+MODEL_PATH = os.path.join(ARTIFACTS_DIR, "model.pkl")
+SCORED_PATH = os.path.join(ARTIFACTS_DIR, "scored_students.csv")
 
 CATALOG = {
     "💸 Финансы": {
@@ -226,20 +231,32 @@ CATALOG = {
     },
 }
 
-st.set_page_config(page_title=f"{UNI} · Бот для учеников", page_icon="🍋", layout="centered")
+TOP_FEATURES = pd.DataFrame({
+    "Признак": [
+        "Входы в LMS за 4 нед. (Logins_4_Weeks)",
+        "Средняя недельная активность (Average_Weekly_Activity)",
+        "Средний балл (Average_Grade)",
+        "Доля сданных ДЗ (Completion_Rate)",
+        "Обращения в поддержку (Inquiries_4_Weeks)",
+    ],
+    "Важность": [0.18, 0.17, 0.13, 0.10, 0.04],
+})
+
+st.set_page_config(page_title=f"{UNI} · Платформа и модель риска", page_icon="🍋", layout="centered")
 st.markdown("""<style>
 @import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&family=DM+Mono&display=swap');
 :root{--bg:#FFF8D6;--uv:#3D2A8C;--cit:#DDE82B;--pk:#FFB6E1;--lv:#CFC4FF}
 .stApp{background-color:var(--bg);background-image:linear-gradient(#e9e2a8 1px,transparent 1px),linear-gradient(90deg,#e9e2a8 1px,transparent 1px);background-size:28px 28px;font-family:'Bricolage Grotesque',sans-serif;color:var(--uv)}
 header[data-testid=stHeader]{background:transparent}
 h1,h2,h3,p,span,label,div{color:var(--uv)}
-.hero{border:3px solid var(--uv);border-radius:24px;background:#fff;padding:22px 26px;box-shadow:6px 6px 0 var(--uv);position:relative;margin-bottom:22px}
-.hero h1{font-size:2.3rem;font-weight:800;line-height:1.08;margin:6px 0}
+.hero{border:3px solid var(--uv);border-radius:24px;background:#fff;padding:22px 26px;box-shadow:6px 6px 0 var(--uv);position:relative;margin-bottom:20px}
+.hero h1{font-size:2.2rem;font-weight:800;line-height:1.08;margin:6px 0}
 .hero h1 mark{background:var(--cit);padding:0 8px;border-radius:8px;display:inline-block}
 .tag{display:inline-block;font-family:'DM Mono',monospace;font-size:.72rem;border:2px solid var(--uv);border-radius:99px;padding:3px 12px;background:var(--pk);margin-right:6px;margin-bottom:4px}
 .tag.b{background:var(--cit)}
 .stk{position:absolute;right:18px;top:-16px;background:var(--uv);color:var(--bg)!important;font-family:'DM Mono',monospace;font-size:.75rem;padding:6px 12px;border-radius:10px;transform:rotate(4deg)}
 .stk *{color:var(--bg)!important}
+.card{border:2.5px solid var(--uv);border-radius:20px;background:#fff;padding:16px 18px;box-shadow:4px 4px 0 var(--uv);margin-bottom:12px}
 .stButton>button{border:2.5px solid var(--uv);border-radius:99px;background:#fff;color:var(--uv);font-weight:800;box-shadow:3px 3px 0 var(--uv);transition:.12s;width:100%}
 .stButton>button:hover{background:var(--cit);transform:translate(-1px,-1px);box-shadow:5px 5px 0 var(--uv);color:var(--uv);border-color:var(--uv)}
 .stButton>button:active{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--uv)}
@@ -272,69 +289,226 @@ def get_reply(subj, case_name, q):
     base_guide = CATALOG[subj]["cases"][case_name][q]
     target_md = CATALOG[subj]["md_file"]
     md_content = read_md_file(target_md)
-
     if md_content:
         snip = find_snippet(md_content, f"{case_name} {q}")
         suffix = " (общий материал платформы)" if target_md == "orda_business.md" else ""
-        source_line = f"\n\n> 📎 Файл `{target_md}`{suffix}: {snip}…"
+        source_line = f"\n\n> 📎 Файл {target_md}{suffix}: {snip}…"
     else:
         source_line = ""
+    return f"{case_name}\n\n{base_guide}{source_line}"
 
-    return f"**{case_name}**\n\n{base_guide}{source_line}"
+@st.cache_resource
+def load_model_artifact():
+    if os.path.isfile(MODEL_PATH):
+        try:
+            return joblib.load(MODEL_PATH)
+        except Exception:
+            return None
+    return None
 
-ss = st.session_state
-ss.setdefault("subj", list(CATALOG)[0])
-cases_for_subj = list(CATALOG[ss.subj]["cases"].keys())
-ss.setdefault("case", cases_for_subj[0])
-if ss.case not in cases_for_subj:
-    ss.case = cases_for_subj[0]
-ss.setdefault("msgs", [])
+@st.cache_data
+def load_scored_students():
+    if os.path.isfile(SCORED_PATH):
+        try:
+            return pd.read_csv(SCORED_PATH)
+        except Exception:
+            return None
+    return None
 
-st.markdown(f"""<div class="hero"><div class="stk">✦ Orda Business</div>
-<span class="tag b">Бот для учеников</span><span class="tag">Разбор по кейсам</span>
-<h1>{UNI}:<br>разбор <mark>примеров</mark> и вопросов</h1>
-<div style="font-size:.95rem">Выбирай предмет, пример и готовый вопрос — бот подскажет логику шагами.</div></div>""", unsafe_allow_html=True)
+def heuristic_risk(logins, avg_grade, completion_rate, inquiries, has_debt, debt_over_30):
+    score = 0.14
+    if logins <= 15:
+        score += 0.30
+    elif logins <= 25:
+        score += 0.10
+    elif logins > 35:
+        score -= 0.08
+    if completion_rate < 0.70:
+        score += 0.25
+    elif completion_rate > 0.85:
+        score -= 0.05
+    if avg_grade < 60:
+        score += 0.22
+    elif avg_grade < 70:
+        score += 0.10
+    if debt_over_30:
+        score += 0.12
+    elif has_debt:
+        score += 0.10
+    if inquiries >= 4:
+        score += 0.05
+    return max(0.02, min(0.97, round(score, 3)))
 
-st.markdown('<div class="sec">/ 01 выбери предмет</div>', unsafe_allow_html=True)
-cols = st.columns(len(CATALOG))
-for col, s in zip(cols, CATALOG):
-    with col:
-        st.markdown(f'<div class="{"sel" if ss.subj == s else ""}">', unsafe_allow_html=True)
-        if st.button(s, key=f"subj_{s}"):
-            ss.subj = s
-            ss.case = list(CATALOG[s]["cases"].keys())[0]
-            st.rerun()
-        st.markdown("</div>", unsafe_allow_html=True)
+def predict_student_risk(model, row_df, fallback_prob):
+    if model is not None:
+        try:
+            if hasattr(model, "predict_proba"):
+                return float(model.predict_proba(row_df)[0][1])
+            pred = model.predict(row_df)[0]
+            return float(pred)
+        except Exception:
+            pass
+    return fallback_prob
 
-st.markdown('<div class="sec">/ 02 выбери пример</div>', unsafe_allow_html=True)
-case_names = list(CATALOG[ss.subj]["cases"].keys())
-c_cols = st.columns(len(case_names))
-for col, cname in zip(c_cols, case_names):
-    with col:
-        st.markdown(f'<div class="{"sel" if ss.case == cname else ""}">', unsafe_allow_html=True)
-        if st.button(cname, key=f"case_{ss.subj}_{cname}"):
-            ss.case = cname
-            st.rerun()
-        st.markdown("</div>", unsafe_allow_html=True)
+def evaluate_triggers(logins, avg_grade, completion_rate, has_debt, debt_over_30):
+    triggers = []
+    if logins <= 15:
+        triggers.append("🔴 Посещаемость ≤ 15 входов за 4 нед. (отток в группе ~46,5%) — срочный звонок куратора.")
+    elif logins <= 25:
+        triggers.append("🟡 Посещаемость 16–25 входов за 4 нед. (отток ~15,6%) — триггер внимания и разбор причин.")
+    if completion_rate < 0.70:
+        triggers.append("🔴 Выполнение ДЗ < 70% (отток в группе 45–57%) — разбор задолженностей и мини-план сдач.")
+    if avg_grade < 60:
+        triggers.append("🔴 Средний балл < 60 (отток 43–56%) — нужен персональный учебный план.")
+    elif avg_grade < 70:
+        triggers.append("🟡 Средний балл < 70 (отток ~24%) — подключить тьютора для разбора сложных тем.")
+    if debt_over_30:
+        triggers.append("🔴 Просрочка оплаты > 30 дней — предложить реструктуризацию или рассрочку.")
+    elif has_debt:
+        triggers.append("🟡 Есть долг без просрочки > 30 дней (ранний сигнал, отток ~28,5% при долге до 100 тыс. ₸) — мягкое напоминание и план оплаты.")
+    return triggers
+    st.markdown(f"""<div class="hero"><div class="stk">✦ Orda Business</div>
+<span class="tag b">Учебная платформа</span><span class="tag">Кейсы + ML-риск оттока</span>
+<h1>{UNI}:<br><mark>обучение</mark> и прогноз риска</h1>
+<div style="font-size:.95rem">Разбор примеров по шагам и интерактивная оценка риска отчисления студентов.</div></div>""", unsafe_allow_html=True)
 
-st.markdown('<div class="sec">/ 03 выбери готовый вопрос</div>', unsafe_allow_html=True)
-questions = list(CATALOG[ss.subj]["cases"][ss.case].keys())
-picked_q = None
-q_cols = st.columns(2)
-for idx, q_text in enumerate(questions):
-    if q_cols[idx % 2].button(q_text, key=f"q_{ss.subj}_{ss.case}_{idx}"):
-        picked_q = q_text
+tab_student, tab_risk = st.tabs(["🍋 Тренажёр ученика", "📊 Риск оттока и кураторы"])
 
-if picked_q:
-    reply = get_reply(ss.subj, ss.case, picked_q)
-    ss.msgs.append({"role": "user", "text": f"**{ss.case}** — {picked_q}"})
-    ss.msgs.append({"role": "assistant", "text": reply})
-    st.rerun()
+with tab_student:
+    ss = st.session_state
+    ss.setdefault("subj", list(CATALOG)[0])
+    cases_for_subj = list(CATALOG[ss.subj]["cases"].keys())
+    ss.setdefault("case", cases_for_subj[0])
+    if ss.case not in cases_for_subj:
+        ss.case = cases_for_subj[0]
+    ss.setdefault("msgs", [])
 
-if ss.msgs:
-    st.markdown('<div class="sec">/ 04 ответ бота</div>', unsafe_allow_html=True)
-    for m in ss.msgs[-6:]:
-        with st.chat_message(m["role"], avatar="🧑‍🎓" if m["role"] == "user" else "🍋"):
-            st.markdown(m["text"])
+    st.markdown('<div class="sec">/ 01 выбери предмет</div>', unsafe_allow_html=True)
+    cols = st.columns(len(CATALOG))
+    for col, s in zip(cols, CATALOG):
+        with col:
+            st.markdown(f'<div class="{"sel" if ss.subj == s else ""}">', unsafe_allow_html=True)
+            if st.button(s, key=f"subj_{s}"):
+                ss.subj = s
+                ss.case = list(CATALOG[s]["cases"].keys())[0]
+                st.rerun()
+            st.markdown("</div>", unsafe_allow_html=True)
 
-st.caption("Учебный бот для учеников Orda Business · выбор из готовых вопросов.")
+    st.markdown('<div class="sec">/ 02 выбери пример</div>', unsafe_allow_html=True)
+    case_names = list(CATALOG[ss.subj]["cases"].keys())
+    c_cols = st.columns(len(case_names))
+    for col, cname in zip(c_cols, case_names):
+        with col:
+            st.markdown(f'<div class="{"sel" if ss.case == cname else ""}">', unsafe_allow_html=True)
+            if st.button(cname, key=f"case_{ss.subj}_{cname}"):
+                ss.case = cname
+                st.rerun()
+            st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown('<div class="sec">/ 03 выбери готовый вопрос</div>', unsafe_allow_html=True)
+    questions = list(CATALOG[ss.subj]["cases"][ss.case].keys())
+    picked_q = None
+    q_cols = st.columns(2)
+    for idx, q_text in enumerate(questions):
+        if q_cols[idx % 2].button(q_text, key=f"q_{ss.subj}_{ss.case}_{idx}"):
+            picked_q = q_text
+
+    if picked_q:
+        reply = get_reply(ss.subj, ss.case, picked_q)
+        ss.msgs.append({"role": "user", "text": f"{ss.case} — {picked_q}"})
+        ss.msgs.append({"role": "assistant", "text": reply})
+        st.rerun()
+
+    if ss.msgs:
+        st.markdown('<div class="sec">/ 04 ответ бота</div>', unsafe_allow_html=True)
+        for m in ss.msgs[-6:]:
+            with st.chat_message(m["role"], avatar="🧑‍🎓" if m["role"] == "user" else "🍋"):
+                st.markdown(m["text"])
+
+with tab_risk:
+    model = load_model_artifact()
+    scored_df = load_scored_students()
+
+    st.markdown('<div class="sec">/ 01 сводка по скорингу (2 000 студентов)</div>', unsafe_allow_html=True)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Высокий риск", "282", "≥ 0.65")
+    k2.metric("Средний риск", "233", "0.35–0.65")
+    k3.metric("Низкий риск", "1 485", "< 0.35")
+    k4.metric("Средний отток", "14,6%", "по базе")
+
+    st.markdown('<div class="sec">/ 02 симулятор риска студента</div>', unsafe_allow_html=True)
+    c_left, c_right = st.columns([1.15, 1])
+
+    with c_left:
+        with st.container(border=True):
+            logins = st.slider("Входы в LMS за 4 недели", 0, 70, 14)
+            avg_weekly = st.slider("Средняя недельная активность", 0.0, 15.0, round(logins / 4.0, 1), step=0.5)
+            completion_pct = st.slider("Выполнено заданий (%)", 0, 100, 62)
+            avg_grade = st.slider("Средний балл", 30.0, 100.0, 64.0, step=0.5)
+            inquiries = st.slider("Обращений в поддержку за 4 недели", 0, 10, 3)
+            has_debt = st.checkbox("Есть задолженность по оплате", value=True)
+            debt_over_30 = st.checkbox("Просрочка > 30 дней", value=False)
+            debt_amount = st.number_input("Сумма долга (KZT)", min_value=0, max_value=300000, value=65000 if has_debt else 0, step=5000)
+            completion_rate = completion_pct / 100.0
+    expected_hw = 8.0
+    submitted_hw = round(expected_hw * completion_rate, 1)
+
+    input_row = pd.DataFrame([{
+        "Logins_4_Weeks": logins,
+        "Average_Weekly_Activity": avg_weekly,
+        "Assignments_Submitted": submitted_hw,
+        "Assignments_Expected": expected_hw,
+        "Completion_Rate": completion_rate,
+        "Inquiries_4_Weeks": inquiries,
+        "Average_Grade": avg_grade,
+        "Debt_Amount_KZT": debt_amount,
+        "Debt_Over_30_Days": "Yes" if debt_over_30 else "No",
+        "Has_Debt": 1 if has_debt else 0,
+    }])
+
+    fb_prob = heuristic_risk(logins, avg_grade, completion_rate, inquiries, has_debt, debt_over_30)
+    prob = predict_student_risk(model, input_row, fb_prob)
+
+    if prob >= 0.65:
+        risk_label = "🔴 Высокий риск"
+    elif prob >= 0.35:
+        risk_label = "🟡 Средний риск"
+    else:
+        risk_label = "🟢 Низкий риск"
+
+    triggers = evaluate_triggers(logins, avg_grade, completion_rate, has_debt, debt_over_30)
+
+    with c_right:
+        with st.container(border=True):
+            st.markdown(f"### {risk_label}")
+            st.metric("Вероятность отчисления", f"{prob * 100:.1f}%")
+            st.progress(min(max(prob, 0.0), 1.0))
+            st.caption(f"Сработало триггеров куратора: {len(triggers)}")
+            if triggers:
+                for t in triggers:
+                    st.markdown(f"- {t}")
+            else:
+                st.success("Пороги риска не превышены — студент в стабильной зоне.")
+
+    st.markdown('<div class="sec">/ 03 топ-5 факторов влияния на модель</div>', unsafe_allow_html=True)
+    st.bar_chart(TOP_FEATURES.set_index("Признак")["Важность"], horizontal=True)
+
+    if scored_df is not None and not scored_df.empty:
+        st.markdown('<div class="sec">/ 04 список студентов из скоринга</div>', unsafe_allow_html=True)
+        risk_col = next((c for c in ["Risk_Level", "risk_level", "Segment"] if c in scored_df.columns), None)
+        prob_col = next((c for c in ["Churn_Probability", "churn_probability", "Probability"] if c in scored_df.columns), None)
+
+        view_df = scored_df.copy()
+        if risk_col:
+            options = ["Все"] + sorted(view_df[risk_col].dropna().astype(str).unique().tolist())
+            selected_risk = st.selectbox("Фильтр по уровню риска", options)
+            if selected_risk != "Все":
+                view_df = view_df[view_df[risk_col].astype(str) == selected_risk]
+        if prob_col:
+            view_df = view_df.sort_values(by=prob_col, ascending=False)
+
+        st.dataframe(view_df.head(30), use_container_width=True, hide_index=True)
+    else:
+        st.info("Файл model_artifacts/scored_students.csv пока не найден в папке проекта — симулятор выше работает в автономном режиме.")
+
+st.caption("Orda Business · учебный тренажёр и оценка риска оттока.")
