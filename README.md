@@ -1,4 +1,3 @@
-# orda-business-app
 
 # Orda Business · ИИ-тьютор и панель куратора
 
