@@ -344,15 +344,6 @@ def get_reply(subj, case_name, q):
         source_line = ""
     return f"{case_name}\n\n{base_guide}{source_line}"
 
-@st.cache_resource
-def load_model_artifact():
-    if joblib is not None and os.path.isfile(MODEL_PATH):
-        try:
-            return joblib.load(MODEL_PATH)
-        except Exception:
-            return None
-    return None
-
 @st.cache_data
 def load_scored_students():
     if os.path.isfile(SCORED_PATH):
@@ -362,47 +353,17 @@ def load_scored_students():
             return None
     return None
 
-def heuristic_risk(logins, avg_grade, completion_rate, inquiries, has_debt, debt_over_30):
-    score = 0.14
-    if logins <= 15:
-        score += 0.30
-    elif logins <= 25:
-        score += 0.10
-    elif logins > 35:
-        score -= 0.08
-    if completion_rate < 0.70:
-        score += 0.25
-    elif completion_rate > 0.85:
-        score -= 0.05
-    if avg_grade < 60:
-        score += 0.22
-    elif avg_grade < 70:
-        score += 0.10
-    if debt_over_30:
-        score += 0.12
-    elif has_debt:
-        score += 0.10
-    if inquiries >= 4:
-        score += 0.05
-    return max(0.02, min(0.97, round(score, 3)))
-
-def predict_student_risk(model, row_df, fallback_prob):
-    if model is not None:
-        try:
-            if hasattr(model, "predict_proba"):
-                return float(model.predict_proba(row_df)[0][1])
-            pred = model.predict(row_df)[0]
-            return float(pred)
-        except Exception:
-            pass
-    return fallback_prob
+def model_risk(logins, completion_rate):
+    # Exact published B04 logistic regression; no heuristic fallback.
+    import math
+    z = 2.2396866599807193 - 0.9902405061944763 * (logins / 10) - 2.256112486402833 * completion_rate
+    return 1 / (1 + math.exp(-z))
 
 
 # ───────── куратор: логика ─────────
 LVL = {"hi": ("🔴", "Высокий риск"), "mid": ("🟡", "Средний риск"), "lo": ("🟢", "Низкий риск")}
 RU2LVL = {"hi": "Высокий", "mid": "Средний", "lo": "Низкий"}
-FACTORS = [("Как часто заходит в LMS", 0.18), ("Сколько занимается в неделю", 0.17), ("Средний балл", 0.13),
-           ("Доля сданных заданий", 0.10), ("Обращения в поддержку", 0.04)]
+FACTORS = [("Входы в LMS (+10 входов)", 0.9902405061944763), ("Доля сданных заданий (+100 п.п.)", 2.256112486402833)]
 DRAFT = {
     "logins": "Мы заметили, что вас давно не было в LMS — всё ли в порядке? Можем подстроить график под вас.",
     "hw": "Накопились несданные задания — давайте вместе составим короткий план сдачи, шаг за шагом.",
@@ -413,7 +374,7 @@ DRAFT = {
     "ok": "Хотим узнать, как идёт обучение и нужна ли вам помощь.",
 }
 
-def level_of(p): return "hi" if p >= 0.65 else "mid" if p >= 0.35 else "lo"
+def level_of(p): return "hi" if p >= 0.65 else "mid" if p >= 0.08 else "lo"
 
 def reasons(logins, grade, comp, has_debt, debt30, inq):
     r = []
@@ -463,15 +424,13 @@ DEMO = pd.DataFrame({
 @st.cache_data
 def prepare(df):
     d = df.copy()
-    pc = first_col(d, ["Churn_Probability", "churn_probability", "Probability", "Risk_Score"])
     rs_all, probs = [], []
     for _, row in d.iterrows():
         lg = num(row, ["Logins_4_Weeks"], 30); gr = num(row, ["Average_Grade"], 75)
         cp = num(row, ["Completion_Rate"], 0.85); cp = cp / 100 if cp > 1 else cp
         hd = flag(row, ["Has_Debt"]) or num(row, ["Debt_Amount_KZT"], 0) > 0; d30 = flag(row, ["Debt_Over_30_Days"]); iq = num(row, ["Inquiries_4_Weeks"], 0)
         rs_all.append(reasons(lg, gr, cp, hd, d30, iq))
-        p = num(row, [pc], None) if pc else None
-        probs.append(p if p is not None else heuristic_risk(lg, gr, cp, iq, hd, d30))
+        probs.append(model_risk(lg, cp))
     d["_p"] = [x / 100 if x > 1 else x for x in probs]
     d["_lvl"] = d["_p"].map(level_of)
     d["_why"] = rs_all
@@ -481,6 +440,7 @@ def prepare(df):
 tab_student, tab_risk = st.tabs(["🍋 Тренажёр ученика", "📊 Панель куратора"])
 
 with tab_student:
+    st.caption("Демонстрационный режим: подготовленные учебные ответы, без вызова LLM.")
     h(f"""<div class="hero"><div class="stk">✦ {UNI}</div>
 <span class="tag b">Бот для учеников</span><span class="tag">Кейсы + материалы курса</span>
 <h1>{UNI}:<br>разбор <mark>примеров</mark> и вопросов</h1>
@@ -527,10 +487,10 @@ with tab_student:
 
 # ───────── страница 2: панель куратора ─────────
 with tab_risk:
-    model = load_model_artifact()
     raw = load_scored_students()
     is_demo = raw is None or raw.empty
     df = prepare(DEMO if is_demo else raw)
+    st.caption("Модель B04: логистическая регрессия. Сигналы для контакта — отдельные правила поддержки, не объяснение всех коэффициентов.")
 
     h(f"""<div class="hero"><div class="stk">✦ для кураторов</div>
 <span class="tag b">Без кода и формул</span><span class="tag">Прогноз риска ухода</span>
@@ -538,7 +498,7 @@ with tab_risk:
 <div class="sub">Здесь видно, кто из студентов может уйти, почему, и что сказать. Модель только подсказывает — решение всегда за вами.</div></div>
 <div class="steps">
 <div class="step"><div class="num">1</div><b>Откройте «Кому написать».</b> Самые рискованные студенты уже наверху.</div>
-<div class="step"><div class="num">2</div><b>Прочитайте причины</b> и скопируйте готовое сообщение.</div>
+<div class="step"><div class="num">2</div><b>Прочитайте сигналы для контакта</b> и скопируйте готовое сообщение.</div>
 <div class="step"><div class="num">3</div><b>Сомневаетесь?</b> Проверьте студента вручную на вкладке «Проверить студента».</div></div>""")
 
     t_list, t_sim, t_help = st.tabs(["📋 Кому написать", "🧪 Проверить студента", "📖 Как читать"])
@@ -546,7 +506,7 @@ with tab_risk:
     # --- вкладка 1
     with t_list:
         if is_demo:
-            h('<div class="note">🧸 Файл со студентами не найден — показаны <b>демо-данные</b> (6 студентов). Положите <code>model_artifacts/scored_students.csv</code> в проект, и здесь появятся реальные.</div>')
+            h('<div class="note">🧸 Файл со студентами не найден — показаны <b>демо-данные</b> (6 студентов). Положите <code>model_artifacts/scored_students.csv</code> в проект, и здесь появятся синтетические данные проекта.</div>')
         n = len(df); cnt = df["_lvl"].value_counts()
         ch = first_col(df, ["Churned", "Churn", "Dropped_Out", "Dropout", "Is_Churned"])
         avg = (df[ch].astype(str).str.lower().isin(["yes", "1", "true", "да"]).mean() * 100) if ch and not is_demo else df["_p"].mean() * 100
@@ -554,7 +514,7 @@ with tab_risk:
         h(f"""<div class="tiles">
 <div class="tile hi"><div class="n">{cnt.get('hi', 0):,}</div><div class="l">🔴 Высокий риск</div><div class="s">звонок на этой неделе</div></div>
 <div class="tile mid"><div class="n">{cnt.get('mid', 0):,}</div><div class="l">🟡 Средний риск</div><div class="s">написать и узнать причину</div></div>
-<div class="tile lo"><div class="n">{cnt.get('lo', 0):,}</div><div class="l">🟢 Низкий риск</div><div class="s">всё в порядке</div></div>
+<div class="tile lo"><div class="n">{cnt.get('lo', 0):,}</div><div class="l">🟢 Низкий риск</div><div class="s">ниже порога вмешательства</div></div>
 <div class="tile all"><div class="n">{avg:.1f}%</div><div class="l">Средний отток</div><div class="s">всего студентов: {n:,}</div></div></div>""".replace(",", " "))
 
         h('<div class="sec">/ 02 кому написать</div>')
@@ -604,33 +564,26 @@ with tab_risk:
                     inquiries = st.slider("Обращений в поддержку за 4 недели", 0, 10, 3)
                     debt_amount = st.number_input("Сумма долга (₸)", 0, 300000, 65000, step=5000, disabled=not has_debt)
         if not has_debt: debt_amount, debt_over_30 = 0, False
-        expected_hw = 8
-        submitted_hw = round(expected_hw * completion_pct / 100)
-        completion_rate = submitted_hw / expected_hw
-        row = pd.DataFrame([{"Logins_4_Weeks": logins, "Average_Weekly_Activity": avg_weekly, "Assignments_Submitted": submitted_hw,
-                             "Assignments_Expected": expected_hw, "Completion_Rate": completion_rate, "Inquiries_4_Weeks": inquiries,
-                             "Average_Grade": avg_grade, "Debt_Amount_KZT": debt_amount,
-                             "Debt_Over_30_Days": "Yes" if debt_over_30 else "No", "Has_Debt": 1 if has_debt else 0}])
-        fb = heuristic_risk(logins, avg_grade, completion_rate, inquiries, has_debt, debt_over_30)
-        prob = float(min(max(predict_student_risk(model, row, fb), 0.0), 1.0))
+        completion_rate = completion_pct / 100
+        prob = model_risk(logins, completion_rate)
         lv = level_of(prob); ic, lt = LVL[lv]
         rs = reasons(logins, avg_grade, completion_rate, has_debt, debt_over_30, inquiries)
         with c_r:
-            h(f"""<div class="res {lv}"><div class="lab">{ic} {lt}</div><div class="big">{prob * 100:.0f}%</div><div class="meta">вероятность, что студент уйдёт</div>
+            h(f"""<div class="res {lv}"><div class="lab">{ic} {lt}</div><div class="big">{prob * 100:.0f}%</div><div class="meta">оценка вероятности отсева</div>
 <div class="bar"><i style="width:{prob * 100:.0f}%"></i></div>{why_html(rs)}</div>""")
         h('<div class="sec">/ готовое сообщение для этого студента</div>')
         st.code(draft(rs), language=None)
-        h('<div class="note">Это тренажёр: цифры не из базы, а из ползунков. Он помогает понять, какие признаки сильнее всего тянут риск вверх.</div>')
+        h('<div class="note">Это тренажёр: цифры не из базы, а из ползунков. Только входы в LMS и доля заданий меняют вероятность. Остальные поля используются для рекомендаций, а не для скоринга.</div>')
 
     # --- вкладка 3
     with t_help:
         h("""<div class="sec">/ что значат цвета</div>
-<div class="card hi"><b>🔴 Высокий (от 65%)</b> — студент, скорее всего, уйдёт без помощи. Позвоните или напишите в ближайшие дни.</div>
-<div class="card mid"><b>🟡 Средний (35–65%)</b> — есть тревожные признаки. Напишите, узнайте, что мешает учиться.</div>
-<div class="card lo"><b>🟢 Низкий (до 35%)</b> — всё стабильно. Достаточно общего контакта.</div>
+<div class="card hi"><b>🔴 Высокий (от 65%)</b> — повышенный приоритет контакта. Позвоните или напишите в ближайшие дни.</div>
+<div class="card mid"><b>🟡 Средний (от 8% до 65% (не включая 65%))</b> — есть тревожные признаки. Напишите, узнайте, что мешает учиться.</div>
+<div class="card lo"><b>🟢 Низкий (менее 8%)</b> — ниже порога вмешательства; обычная поддержка сохраняется.</div>
 <div class="sec">/ на что смотрит модель</div>""")
-        h("".join(f'<div class="fact"><div class="nm">{n}</div><div class="tr"><i style="width:{w / 0.18 * 100:.0f}%"></i></div><b>{w:.2f}</b></div>' for n, w in FACTORS))
-        h("""<div class="meta">Чем длиннее полоска, тем сильнее признак влияет на прогноз.</div>
+        h("".join(f'<div class="fact"><div class="nm">{n}</div><div class="tr"><i style="width:{w / 2.256112486402833 * 100:.0f}%"></i></div><b>{w:.2f}</b></div>' for n, w in FACTORS))
+        h("""<div class="meta">Показаны абсолютные коэффициенты логистической регрессии (оба отрицательные). Масштабы признаков различаются; длина полоски не является универсальной важностью. Порог 8% выбран на validation по стоимости ошибок; 65% — только визуальный приоритет.</div>
 <div class="sec">/ важно помнить</div>
 <div class="note">🤝 Модель не знает личных обстоятельств студента. Она подсказывает, с кем поговорить в первую очередь, но решение принимает человек.<br>🔒 В списке только ID студентов — без имён. Не пересылайте таблицу за пределы команды.<br>🔁 Данные обновляются при каждом новом скоринге — смотрите дату файла.</div>""")
 
